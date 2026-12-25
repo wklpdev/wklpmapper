@@ -96,7 +96,7 @@ int wmain(int argc, wchar_t* argv[]) {
     Byovd::SetLog(Log);
     Byovd::SetLogFile(LogFile);
 
-    wprintf(L"\n  wklpmapper v1\n\n");
+    wprintf(L"\n  wklpmapper v1.1\n\n");
 
     if (!Prot::IsAdmin()) {
         wprintf(L"[-] need admin\n");
