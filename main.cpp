@@ -55,22 +55,30 @@ void LogInit() {
     }
 }
 
-void Log(const wchar_t* msg) {
-    wprintf(L"%s\n", msg);
+static void WriteLogFile(const wchar_t* msg) {
     if (g_logHandle != INVALID_HANDLE_VALUE) {
-        // convert wide to narrow UTF-8 for the log
         char buf[1024];
         int len = WideCharToMultiByte(CP_UTF8, 0, msg, -1, buf + 20, sizeof(buf) - 24, nullptr, nullptr);
         if (len > 0) {
             DWORD tick = GetTickCount();
             int prefix = sprintf_s(buf, 20, "[%lu] ", tick);
-            // move the converted string right after prefix
             memmove(buf + prefix, buf + 20, len);
-            int total = prefix + len - 1; // len includes null terminator
+            int total = prefix + len - 1;
             buf[total] = '\r'; buf[total+1] = '\n';
             LogRaw(buf, total + 2);
         }
     }
+}
+
+// console + file
+void Log(const wchar_t* msg) {
+    wprintf(L"%s\n", msg);
+    WriteLogFile(msg);
+}
+
+// file only — sub-module verbose output
+void LogFile(const wchar_t* msg) {
+    WriteLogFile(msg);
 }
 
 LONG WINAPI CrashHandler(EXCEPTION_POINTERS* ep) {
@@ -86,8 +94,9 @@ int wmain(int argc, wchar_t* argv[]) {
     LogInit();
     Prot::SetLog(Log);
     Byovd::SetLog(Log);
+    Byovd::SetLogFile(LogFile);
 
-    wprintf(L"\n--- wklpmapper ---\n\n");
+    wprintf(L"\n  wklpmapper v1\n\n");
 
     if (!Prot::IsAdmin()) {
         wprintf(L"[-] need admin\n");

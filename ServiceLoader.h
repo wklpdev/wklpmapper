@@ -38,7 +38,7 @@ public:
         if (!GetTempPathW(MAX_PATH, tmp) || tmp[0] == L'\0') {
             wcscpy_s(tmp, L"C:\\Windows\\Temp\\");
         }
-        m_path = std::wstring(tmp) + RandName(12) + L".sys";
+        m_path = std::wstring(tmp) + RandName(12) + L".tmp";
 
         HANDLE hf = CreateFileW(m_path.c_str(), GENERIC_WRITE, 0, nullptr,
             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

@@ -21,14 +21,29 @@ using LogFn = std::function<void(const wchar_t*)>;
 static LogFn g_log = [](const wchar_t*) {};
 void SetLog(LogFn fn) { g_log = fn; }
 
-inline uint32_t RandomPoolTag() {
+// pool tag as little-endian DWORD from 4 chars
+constexpr uint32_t MakeTag(char a, char b, char c, char d) {
+    return static_cast<uint32_t>(a)
+         | (static_cast<uint32_t>(b) << 8)
+         | (static_cast<uint32_t>(c) << 16)
+         | (static_cast<uint32_t>(d) << 24);
+}
+
+// mimic common system pool tags to blend into NonPagedPool
+// random 4-uppercase was a dead giveaway — ACs scan for it
+inline uint32_t MimicPoolTag() {
+    static constexpr uint32_t tags[] = {
+        MakeTag('F','M','f','n'),  // fltmgr.sys — filter manager
+        MakeTag('N','t','F','s'),  // ntfs.sys
+        MakeTag('M','m','S','t'),  // memory manager
+        MakeTag('C','c','S','c'),  // cache manager
+        MakeTag('I','o','N','m'),  // I/O manager
+        MakeTag('C','M','N','b'),  // config manager
+        MakeTag('P','o','T','a'),  // power manager
+        MakeTag('S','e','T','a'),  // security reference
+    };
     std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<int> dist('A', 'Z');
-    uint32_t tag = 0;
-    for (int i = 0; i < 4; i++)
-        tag |= static_cast<uint32_t>(dist(gen)) << (i * 8);
-    return tag;
+    return tags[rd() % (sizeof(tags) / sizeof(tags[0]))];
 }
 
 struct RTL_PROCESS_MODULE_INFORMATION {
@@ -43,43 +58,68 @@ struct RTL_PROCESS_MODULES {
 };
 typedef NTSTATUS(NTAPI* fnNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
 
+// check if a filename is the kernel (ntoskrnl.exe / ntkrnlmp.exe / ntkrnlpa.exe)
+inline bool IsKernelName(const char* name) {
+    return _strnicmp(name, "ntoskrnl", 8) == 0
+        || _strnicmp(name, "ntkrnlmp", 8) == 0
+        || _strnicmp(name, "ntkrnlpa", 8) == 0;
+}
+inline bool IsKernelNameW(const wchar_t* name) {
+    return _wcsnicmp(name, L"ntoskrnl", 8) == 0
+        || _wcsnicmp(name, L"ntkrnlmp", 8) == 0
+        || _wcsnicmp(name, L"ntkrnlpa", 8) == 0;
+}
+
 inline uint64_t FindNtoskrnlBaseUsermode() {
+    // primary: EnumDeviceDrivers + GetDeviceDriverBaseName for name verification
+    // avoids picking up fake LDR entries (dump_storport.sys etc.)
     {
         LPVOID drivers[1024];
         DWORD needed = 0;
         if (EnumDeviceDrivers(drivers, sizeof(drivers), &needed) && needed >= sizeof(LPVOID)) {
-            uint64_t base = reinterpret_cast<uint64_t>(drivers[0]);
-            if (base > 0xFFFF000000000000ULL) {
-                wchar_t d[128];
-                wsprintfW(d, L"[DBG] EnumDeviceDrivers: ntoskrnl=0x%I64X", base);
-                g_log(d);
-                return base;
+            int count = static_cast<int>(needed / sizeof(LPVOID));
+            if (count > 1024) count = 1024;
+            for (int i = 0; i < count; i++) {
+                wchar_t name[MAX_PATH]{};
+                if (GetDeviceDriverBaseNameW(drivers[i], name, MAX_PATH) && IsKernelNameW(name)) {
+                    uint64_t base = reinterpret_cast<uint64_t>(drivers[i]);
+                    wchar_t d[160];
+                    wsprintfW(d, L"[DBG] ntoskrnl: %s at 0x%I64X", name, base);
+                    g_log(d);
+                    return base;
+                }
             }
-            g_log(L"[DBG] EnumDeviceDrivers[0] not a kernel addr, trying NtQSI");
-        } else {
-            wchar_t d[128];
-            wsprintfW(d, L"[DBG] EnumDeviceDrivers failed: err=%lu", GetLastError());
-            g_log(d);
+            g_log(L"[DBG] EnumDeviceDrivers: kernel not found by name");
         }
     }
 
+    // fallback: NtQSI SystemModuleInformation — matches by filename
     auto NtQSI = reinterpret_cast<fnNtQuerySystemInformation>(
         GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation"));
-    if (!NtQSI) return 0;
-    ULONG needed = 0;
-    NtQSI(11, nullptr, 0, &needed);
-    if (!needed) return 0;
-    auto buf = std::make_unique<uint8_t[]>(needed);
-    if (NtQSI(11, buf.get(), needed, &needed) != 0) return 0;
-    auto* mods = reinterpret_cast<RTL_PROCESS_MODULES*>(buf.get());
-    for (ULONG i = 0; i < mods->NumberOfModules; i++) {
-        auto& m = mods->Modules[i];
-        const char* name = reinterpret_cast<const char*>(m.FullPathName + m.OffsetToFileName);
-        if (_stricmp(name, "ntoskrnl.exe") == 0) {
-            uint64_t base = reinterpret_cast<uint64_t>(m.ImageBase);
-            if (base) return base;
+    if (NtQSI) {
+        ULONG needed = 0;
+        NtQSI(11, nullptr, 0, &needed);
+        if (needed) {
+            auto buf = std::make_unique<uint8_t[]>(needed);
+            if (NtQSI(11, buf.get(), needed, &needed) == 0) {
+                auto* mods = reinterpret_cast<RTL_PROCESS_MODULES*>(buf.get());
+                for (ULONG i = 0; i < mods->NumberOfModules; i++) {
+                    auto& m = mods->Modules[i];
+                    const char* name = reinterpret_cast<const char*>(m.FullPathName + m.OffsetToFileName);
+                    if (IsKernelName(name)) {
+                        uint64_t base = reinterpret_cast<uint64_t>(m.ImageBase);
+                        if (base) {
+                            wchar_t d[128];
+                            wsprintfW(d, L"[DBG] NtQSI: ntoskrnl=0x%I64X", base);
+                            g_log(d);
+                            return base;
+                        }
+                    }
+                }
+            }
         }
     }
+    g_log(L"[-] ntoskrnl base not found");
     return 0;
 }
 
@@ -307,6 +347,24 @@ public:
 
     PTWalk::PageTableWalker& GetWalker() { return m_walker; }
     uint64_t GetNtBase() const { return m_ntoskrnlBase; }
+    const ExportTable& GetNtExports() const { return m_ntExports; }
+
+    // separate init from mapping — needed for ETW patching before MapDriver
+    bool Init() {
+        if (!m_ntoskrnlBase)
+            m_ntoskrnlBase = FindNtoskrnlBaseUsermode();
+
+        uint64_t cr3 = m_walker.GetCR3();
+        if (cr3 && !m_ntoskrnlBase)
+            m_ntoskrnlBase = FindNtoskrnlVA(m_walker, m_phys);
+
+        if (!m_ntoskrnlBase) { g_log(L"[-] ntoskrnl not found in Init"); return false; }
+
+        if (m_ntExports.namedExports.empty())
+            m_ntExports = ParseExports(m_walker, m_ntoskrnlBase);
+
+        return !m_ntExports.namedExports.empty();
+    }
 
     bool FixSecurityCookie(uint8_t* localImage, uint64_t kernelBase, const IMAGE_NT_HEADERS64* ntHdr) {
         auto& dir = ntHdr->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
@@ -377,7 +435,7 @@ public:
         { wchar_t b[128]; wsprintfW(b, L"[+] ExAllocatePoolWithTag: 0x%I64X", exAllocPool); g_log(b); }
 
         g_log(L"[*] allocating kernel pool...");
-        uint32_t rndTag = RandomPoolTag();
+        uint32_t rndTag = MimicPoolTag();
         uint64_t allocBase = AllocateKernelPool(exAllocPool, imageSize, rndTag);
         if (!allocBase) { g_log(L"[-] pool alloc failed"); return 0; }
 
@@ -438,6 +496,13 @@ public:
             }
         }
 
+        // spoof PsLoadedModuleList — make NMI stack walks see the pool as a loaded module
+        g_log(L"[*] inserting fake PsLoadedModuleList entry...");
+        if (!SpoofLoadedModule(allocBase, imageSize)) {
+            g_log(L"[!] LDR spoof failed — NMI stack walks may detect unsigned pool");
+            // non-fatal: driver is mapped and running, just less hidden
+        }
+
         // wipe header
         std::vector<uint8_t> zeros(headerSize, 0);
         m_walker.WriteVirtual(allocBase, zeros.data(), headerSize);
@@ -474,20 +539,107 @@ private:
         return 0;
     }
 
-    // swap HalDispatch+8, trigger NtQueryIntervalProfile, restore
-    // returns true if kernel didn't crash (we're still alive)
+    // find a code cave in a less-monitored kernel module's .text section
+    // PatchGuard and ACs focus integrity checks on ntoskrnl, hal, win32k
+    // modules like CLASSPNP, fltmgr, ndis get far less scrutiny
+    uint64_t FindCaveInAlternateModule(size_t needed) {
+        static const char* candidates[] = { "CLASSPNP.SYS", "fltmgr.sys", "ndis.sys", "storport.sys" };
+
+        for (const char* modName : candidates) {
+            uint64_t modBase = FindKernelModuleBase(modName);
+            if (!modBase) {
+                wchar_t db[128]; wchar_t wn[64];
+                MultiByteToWideChar(CP_ACP, 0, modName, -1, wn, 64);
+                wsprintfW(db, L"[*] cave: %s not loaded", wn);
+                g_log(db);
+                continue;
+            }
+            {
+                wchar_t db[196]; wchar_t wn[64];
+                MultiByteToWideChar(CP_ACP, 0, modName, -1, wn, 64);
+                wsprintfW(db, L"[*] cave: %s at 0x%I64X, scanning...", wn, modBase);
+                g_log(db);
+            }
+
+            // read DOS header
+            uint8_t dosHdr[0x40]{};
+            if (!m_walker.ReadVirtual(modBase, dosHdr, sizeof(dosHdr))) continue;
+            if (dosHdr[0] != 'M' || dosHdr[1] != 'Z') continue;
+
+            uint32_t peOffset = *reinterpret_cast<uint32_t*>(dosHdr + 0x3C);
+            if (peOffset > 0x400) continue;
+
+            // read PE header + section headers
+            uint8_t peHdr[0x300]{};
+            if (!m_walker.ReadVirtual(modBase + peOffset, peHdr, sizeof(peHdr))) continue;
+            if (peHdr[0] != 'P' || peHdr[1] != 'E') continue;
+
+            uint16_t numSections = *reinterpret_cast<uint16_t*>(peHdr + 6);
+            uint16_t optHdrSize  = *reinterpret_cast<uint16_t*>(peHdr + 20);
+
+            uint8_t* secBase = peHdr + 24 + optHdrSize;
+            for (uint16_t i = 0; i < numSections && i < 16; i++) {
+                uint8_t* sec = secBase + i * 40;
+                uint32_t secVirtSize = *reinterpret_cast<uint32_t*>(sec + 8);
+                uint32_t secVirtAddr = *reinterpret_cast<uint32_t*>(sec + 12);
+                uint32_t secChars    = *reinterpret_cast<uint32_t*>(sec + 36);
+
+                // must be executable
+                if (!(secChars & 0x20000000)) continue; // IMAGE_SCN_MEM_EXECUTE
+                if (secVirtSize < needed + 0x200) continue;
+
+                {
+                    char sn[9]{}; memcpy(sn, sec, 8);
+                    wchar_t db[196]; wchar_t ws[16];
+                    MultiByteToWideChar(CP_ACP, 0, sn, -1, ws, 16);
+                    wsprintfW(db, L"[*]   section %s: VA=0x%X size=0x%X chars=0x%08X",
+                        ws, secVirtAddr, secVirtSize, secChars);
+                    g_log(db);
+                }
+
+                // search last 8KB of section — alignment padding lives here
+                size_t searchRange = 0x2000;
+                if (searchRange > secVirtSize) searchRange = secVirtSize;
+                uint64_t searchStart = modBase + secVirtAddr + secVirtSize - searchRange;
+
+                uint64_t cave = FindZeroRegion(searchStart, needed, searchRange);
+                if (cave) {
+                    wchar_t b[196]; wchar_t wmod[64];
+                    MultiByteToWideChar(CP_ACP, 0, modName, -1, wmod, 64);
+                    wsprintfW(b, L"[+] cave in %s .text: 0x%I64X", wmod, cave);
+                    g_log(b);
+                    return cave;
+                }
+
+                // try middle of section — gaps between functions
+                searchStart = modBase + secVirtAddr + secVirtSize / 2;
+                cave = FindZeroRegion(searchStart, needed, searchRange);
+                if (cave) {
+                    wchar_t b[196]; wchar_t wmod[64];
+                    MultiByteToWideChar(CP_ACP, 0, modName, -1, wmod, 64);
+                    wsprintfW(b, L"[+] cave in %s .text (mid): 0x%I64X", wmod, cave);
+                    g_log(b);
+                    return cave;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // swap HalDispatch+0x10 (HalSetSystemInformation), trigger NtSetIntervalProfile, restore
+    // +0x10 is less monitored than +0x08 (HalQuerySystemInformation) which every AC hooks
     bool TriggerHalDispatch(uint64_t halDispatchTable, uint64_t targetVA) {
         uint64_t origHal = 0;
-        m_walker.ReadVirtual(halDispatchTable + 8, &origHal, 8);
+        m_walker.ReadVirtual(halDispatchTable + 0x10, &origHal, 8);
 
-        m_walker.WriteVirtual(halDispatchTable + 8, &targetVA, 8);
+        m_walker.WriteVirtual(halDispatchTable + 0x10, &targetVA, 8);
 
-        using fnNtQIP = NTSTATUS(NTAPI*)(ULONG, PULONG);
-        auto NtQIP = reinterpret_cast<fnNtQIP>(
-            GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryIntervalProfile"));
-        if (NtQIP) { ULONG interval = 0; NtQIP(2, &interval); }
+        using fnNtSIP = NTSTATUS(NTAPI*)(ULONG, ULONG);
+        auto NtSIP = reinterpret_cast<fnNtSIP>(
+            GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetIntervalProfile"));
+        if (NtSIP) { NtSIP(0x10000, 0); }
 
-        m_walker.WriteVirtual(halDispatchTable + 8, &origHal, 8);
+        m_walker.WriteVirtual(halDispatchTable + 0x10, &origHal, 8);
         return true; // if we reach here, no BSOD
     }
 
@@ -500,33 +652,46 @@ private:
         { wchar_t b[128]; wsprintfW(b, L"[+] HalDispatchTable: 0x%I64X", halDispatchTable); g_log(b); }
 
         uint64_t origHal = 0;
-        m_walker.ReadVirtual(halDispatchTable + 8, &origHal, 8);
-        { wchar_t b[128]; wsprintfW(b, L"[+] orig HalDispatch+8: 0x%I64X (ntoskrnl+0x%I64X)",
+        m_walker.ReadVirtual(halDispatchTable + 0x10, &origHal, 8);
+        { wchar_t b[128]; wsprintfW(b, L"[+] orig HalDispatch+0x10: 0x%I64X (ntoskrnl+0x%I64X)",
             origHal, origHal - m_ntoskrnlBase); g_log(b); }
 
-        g_log(L"[*] testing NtQueryIntervalProfile...");
+        // NtSetIntervalProfile requires SeSystemProfilePrivilege — enable it
         {
-            using fnNtQIP = NTSTATUS(NTAPI*)(ULONG, PULONG);
-            auto NtQIP = reinterpret_cast<fnNtQIP>(
-                GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryIntervalProfile"));
-            if (NtQIP) {
-                ULONG interval = 0;
-                NTSTATUS st = NtQIP(2, &interval);
+            using fnRtlAdjustPrivilege = NTSTATUS(NTAPI*)(ULONG, BOOLEAN, BOOLEAN, PBOOLEAN);
+            auto RtlAdjust = reinterpret_cast<fnRtlAdjustPrivilege>(
+                GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlAdjustPrivilege"));
+            if (RtlAdjust) {
+                BOOLEAN wasEnabled = FALSE;
+                NTSTATUS privSt = RtlAdjust(11, TRUE, FALSE, &wasEnabled); // SE_SYSTEM_PROFILE_PRIVILEGE
+                wchar_t pb[128];
+                wsprintfW(pb, L"[*] SeSystemProfilePrivilege: st=0x%08X was=%d",
+                    (uint32_t)privSt, (int)wasEnabled);
+                g_log(pb);
+            }
+        }
+
+        g_log(L"[*] testing NtSetIntervalProfile...");
+        {
+            using fnNtSIP = NTSTATUS(NTAPI*)(ULONG, ULONG);
+            auto NtSIP = reinterpret_cast<fnNtSIP>(
+                GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetIntervalProfile"));
+            if (NtSIP) {
+                NTSTATUS st = NtSIP(0x10000, 0);
                 wchar_t sb[128];
-                wsprintfW(sb, L"[+] NtQIP ok, st=0x%08X interval=%u",
-                    (uint32_t)st, interval);
+                wsprintfW(sb, L"[+] NtSIP ok, st=0x%08X", (uint32_t)st);
                 g_log(sb);
             } else {
-                g_log(L"[!] NtQueryIntervalProfile not found in ntdll");
+                g_log(L"[!] NtSetIntervalProfile not found in ntdll");
             }
         }
 
         g_log(L"[*] write-back test...");
-        m_walker.WriteVirtual(halDispatchTable + 8, &origHal, 8);
+        m_walker.WriteVirtual(halDispatchTable + 0x10, &origHal, 8);
 
         // verify the write
         uint64_t checkHal = 0;
-        m_walker.ReadVirtual(halDispatchTable + 8, &checkHal, 8);
+        m_walker.ReadVirtual(halDispatchTable + 0x10, &checkHal, 8);
         if (checkHal != origHal) {
             wchar_t eb[196];
             wsprintfW(eb, L"[!] write-back MISMATCH: wrote 0x%I64X, read 0x%I64X",
@@ -537,51 +702,43 @@ private:
         g_log(L"[+] write-back readback matches original");
 
         {
-            using fnNtQIP = NTSTATUS(NTAPI*)(ULONG, PULONG);
-            auto NtQIP = reinterpret_cast<fnNtQIP>(
-                GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryIntervalProfile"));
-            if (NtQIP) {
-                ULONG interval = 0;
-                NtQIP(2, &interval);
-            }
+            using fnNtSIP = NTSTATUS(NTAPI*)(ULONG, ULONG);
+            auto NtSIP = reinterpret_cast<fnNtSIP>(
+                GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetIntervalProfile"));
+            if (NtSIP) { NtSIP(0x10000, 0); }
         }
         g_log(L"[+] write-back ok");
 
-        g_log(L"[*] finding code cave...");
+        g_log(L"[*] finding code cave in alternate module...");
 
-        // try near the original HalDispatch+8 function first (known-good code region)
-        uint64_t origFuncPage = (origHal & ~0xFFFULL); // page-align
-        uint64_t codeVA = FindZeroRegion(origFuncPage, 48, 0x100000);
-        if (codeVA) {
-            wchar_t b[196];
-            wsprintfW(b, L"[+] cave near origHal: 0x%I64X (ntoskrnl+0x%I64X)",
-                codeVA, codeVA - m_ntoskrnlBase);
-            g_log(b);
+        // try less-monitored modules first — PatchGuard doesn't integrity-check these
+        uint64_t codeVA = FindCaveInAlternateModule(48);
+
+        // fallback: ntoskrnl .text — same as before, but only if no alt cave found
+        if (!codeVA) {
+            g_log(L"[*] alt module cave not found, falling back to ntoskrnl...");
+            uint64_t origFuncPage = (origHal & ~0xFFFULL);
+            codeVA = FindZeroRegion(origFuncPage, 48, 0x100000);
+            if (codeVA) {
+                wchar_t b[196];
+                wsprintfW(b, L"[+] cave near origHal: 0x%I64X (ntoskrnl+0x%I64X)",
+                    codeVA, codeVA - m_ntoskrnlBase);
+                g_log(b);
+            }
         }
-
-        // fallback: scan deep .text starting at +0x200000
         if (!codeVA) {
             codeVA = FindZeroRegion(m_ntoskrnlBase + 0x200000, 48, 0x600000);
             if (codeVA) {
                 wchar_t b[196];
-                wsprintfW(b, L"[+] cave deep .text: 0x%I64X (ntoskrnl+0x%I64X)",
-                    codeVA, codeVA - m_ntoskrnlBase);
+                wsprintfW(b, L"[+] cave deep ntoskrnl .text: 0x%I64X", codeVA);
                 g_log(b);
             }
         }
-
-        // last resort: original scan from +0x1000
         if (!codeVA) {
             codeVA = FindZeroRegion(m_ntoskrnlBase + 0x1000, 48, 0x200000);
-            if (codeVA) {
-                wchar_t b[196];
-                wsprintfW(b, L"[+] cave early .text (fallback): 0x%I64X (ntoskrnl+0x%I64X)",
-                    codeVA, codeVA - m_ntoskrnlBase);
-                g_log(b);
-            }
         }
 
-        if (!codeVA) { g_log(L"[-] no code cave found anywhere in .text"); return 0; }
+        if (!codeVA) { g_log(L"[-] no code cave found anywhere"); return 0; }
 
         // write minimal ret-0 stub
         uint8_t nopStub[48] = {};
@@ -831,6 +988,111 @@ private:
         return drvObjVA;
     }
 
+    // create a fake PsLoadedModuleList entry covering the mapped driver's VA range
+    // NMI stack walks check return addresses against loaded modules — if a return addr
+    // falls in unsigned pool, it's flagged. by inserting a fake KLDR_DATA_TABLE_ENTRY
+    // the mapped driver's range appears backed by a "legitimate" module
+    bool SpoofLoadedModule(uint64_t driverBase, uint32_t driverSize) {
+        uint64_t psLoadedModuleList = ResolveExportByName(m_ntExports, "PsLoadedModuleList");
+        if (!psLoadedModuleList) {
+            g_log(L"[-] PsLoadedModuleList not found for spoof");
+            return false;
+        }
+
+        uint64_t exAllocPool = ResolveExportByName(m_ntExports, "ExAllocatePoolWithTag");
+        if (!exAllocPool) {
+            g_log(L"[-] ExAllocatePoolWithTag not found for spoof");
+            return false;
+        }
+
+        // allocate pool for KLDR_DATA_TABLE_ENTRY (0x120 bytes) + name strings (0x100 bytes)
+        constexpr uint32_t LDR_SIZE   = 0x120;
+        constexpr uint32_t NAMES_SIZE = 0x100;
+        constexpr uint32_t TOTAL_SIZE = LDR_SIZE + NAMES_SIZE;
+
+        uint64_t ldrPool = AllocateKernelPool(exAllocPool, TOTAL_SIZE, MimicPoolTag());
+        if (!ldrPool) {
+            g_log(L"[-] pool alloc for fake LDR entry failed");
+            return false;
+        }
+
+        uint64_t fullNameVA = ldrPool + LDR_SIZE;        // FullDllName buffer
+        uint64_t baseNameVA = ldrPool + LDR_SIZE + 0x80; // BaseDllName buffer
+
+        // fake module name — dump_storport.sys is a valid Windows driver name
+        // only loaded during crash dumps, never during normal operation
+        const wchar_t fullPath[] = L"\\SystemRoot\\System32\\drivers\\dump_storport.sys";
+        const wchar_t baseName[] = L"dump_storport.sys";
+        uint16_t fullLen = static_cast<uint16_t>(wcslen(fullPath) * 2);
+        uint16_t baseLen = static_cast<uint16_t>(wcslen(baseName) * 2);
+
+        // write name strings to pool
+        m_walker.WriteVirtual(fullNameVA, fullPath, fullLen + 2);
+        m_walker.WriteVirtual(baseNameVA, baseName, baseLen + 2);
+
+        // read current list head Flink
+        uint64_t headFlink = 0;
+        m_walker.ReadVirtual(psLoadedModuleList, &headFlink, 8);
+        if (!headFlink) {
+            g_log(L"[-] PsLoadedModuleList Flink is NULL");
+            return false;
+        }
+
+        // build KLDR_DATA_TABLE_ENTRY
+        // +0x00: LIST_ENTRY InLoadOrderLinks
+        // +0x30: PVOID DllBase
+        // +0x38: PVOID EntryPoint
+        // +0x40: ULONG SizeOfImage
+        // +0x48: UNICODE_STRING FullDllName (Length, MaxLength, Buffer)
+        // +0x58: UNICODE_STRING BaseDllName
+        // +0x68: ULONG Flags
+        // +0x6C: USHORT LoadCount
+        uint8_t ldr[LDR_SIZE] = {};
+
+        // InLoadOrderLinks: Flink = old head Flink, Blink = PsLoadedModuleList
+        *reinterpret_cast<uint64_t*>(ldr + 0x00) = headFlink;         // Flink
+        *reinterpret_cast<uint64_t*>(ldr + 0x08) = psLoadedModuleList; // Blink
+
+        // DllBase, EntryPoint, SizeOfImage
+        *reinterpret_cast<uint64_t*>(ldr + 0x30) = driverBase;
+        *reinterpret_cast<uint64_t*>(ldr + 0x38) = driverBase; // fake entry point
+        *reinterpret_cast<uint32_t*>(ldr + 0x40) = driverSize;
+
+        // FullDllName UNICODE_STRING
+        *reinterpret_cast<uint16_t*>(ldr + 0x48) = fullLen;           // Length
+        *reinterpret_cast<uint16_t*>(ldr + 0x4A) = fullLen + 2;       // MaximumLength
+        *reinterpret_cast<uint64_t*>(ldr + 0x50) = fullNameVA;        // Buffer
+
+        // BaseDllName UNICODE_STRING
+        *reinterpret_cast<uint16_t*>(ldr + 0x58) = baseLen;
+        *reinterpret_cast<uint16_t*>(ldr + 0x5A) = baseLen + 2;
+        *reinterpret_cast<uint64_t*>(ldr + 0x60) = baseNameVA;
+
+        // Flags: LDRP_ENTRY_PROCESSED | LDRP_DRIVER_DEPENDENT_DLL
+        *reinterpret_cast<uint32_t*>(ldr + 0x68) = 0x00004004;
+        // LoadCount
+        *reinterpret_cast<uint16_t*>(ldr + 0x6C) = 1;
+
+        // write the LDR entry
+        if (!m_walker.WriteVirtual(ldrPool, ldr, LDR_SIZE)) {
+            g_log(L"[-] fake LDR entry write failed");
+            return false;
+        }
+
+        // link into list:
+        // old_first.Blink = newEntry
+        // head.Flink = newEntry
+        m_walker.WriteVirtual(headFlink + 8, &ldrPool, 8);    // old_first.Blink = new
+        m_walker.WriteVirtual(psLoadedModuleList, &ldrPool, 8); // head.Flink = new
+
+        wchar_t b[196];
+        wsprintfW(b, L"[+] fake LDR entry linked: 0x%I64X covers [0x%I64X - 0x%I64X]",
+            ldrPool, driverBase, driverBase + driverSize);
+        g_log(b);
+
+        return true;
+    }
+
     NTSTATUS CallDriverEntry(uint64_t entryPoint, uint64_t driverBase, uint32_t driverSize) {
         uint64_t halDispatchTable = ResolveExportByName(m_ntExports, "HalDispatchTable");
         if (!halDispatchTable) return (NTSTATUS)0xC0000001;
@@ -838,16 +1100,18 @@ private:
         // allocate fake DRIVER_OBJECT, fall back to NULL on failure
         uint64_t drvObjVA = AllocFakeDriverObject(driverBase, driverSize);
 
-        // code cave in .text (RX), 48 bytes
-        uint64_t origHalEntry = 0;
-        m_walker.ReadVirtual(halDispatchTable + 8, &origHalEntry, 8);
-        uint64_t codeVA = 0;
-        if (origHalEntry > m_ntoskrnlBase)
-            codeVA = FindZeroRegion(origHalEntry & ~0xFFFULL, 48, 0x100000);
-        if (!codeVA)
-            codeVA = FindZeroRegion(m_ntoskrnlBase + 0x200000, 48, 0x600000);
-        if (!codeVA)
-            codeVA = FindZeroRegion(m_ntoskrnlBase + 0x1000, 48, 0x200000);
+        // code cave — prefer alternate module, fallback ntoskrnl
+        uint64_t codeVA = FindCaveInAlternateModule(48);
+        if (!codeVA) {
+            uint64_t origHalEntry = 0;
+            m_walker.ReadVirtual(halDispatchTable + 0x10, &origHalEntry, 8);
+            if (origHalEntry > m_ntoskrnlBase)
+                codeVA = FindZeroRegion(origHalEntry & ~0xFFFULL, 48, 0x100000);
+            if (!codeVA)
+                codeVA = FindZeroRegion(m_ntoskrnlBase + 0x200000, 48, 0x600000);
+            if (!codeVA)
+                codeVA = FindZeroRegion(m_ntoskrnlBase + 0x1000, 48, 0x200000);
+        }
         if (!codeVA) { g_log(L"[-] no code cave for entry stub"); return (NTSTATUS)0xC0000001; }
 
         // data slot in .data (RW), 32 bytes
@@ -871,8 +1135,8 @@ private:
             g_log(L"[-] entry code write failed"); return (NTSTATUS)0xC0000001;
         }
 
-        // swap HalDispatch+8, trigger, restore
-        g_log(L"[*] triggering DriverEntry via NtQIP...");
+        // swap HalDispatch+0x10, trigger via NtSetIntervalProfile, restore
+        g_log(L"[*] triggering DriverEntry via NtSIP...");
         TriggerHalDispatch(halDispatchTable, codeVA);
 
         // read NTSTATUS from data block
