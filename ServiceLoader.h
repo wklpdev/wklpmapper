@@ -79,7 +79,6 @@ public:
         if (!StartServiceW(m_hSvc, 0, nullptr)) {
             DWORD err = GetLastError();
             if (err != ERROR_SERVICE_ALREADY_RUNNING) {
-                // cleanup: delete service, close handles, remove file
                 DeleteService(m_hSvc);
                 CloseServiceHandle(m_hSvc); m_hSvc = nullptr;
                 CloseServiceHandle(m_hSCM); m_hSCM = nullptr;
@@ -96,10 +95,8 @@ public:
         if (m_hSvc) {
             SERVICE_STATUS ss{};
             if (!ControlService(m_hSvc, SERVICE_CONTROL_STOP, &ss)) {
-                // may fail if already stopped
             }
             if (!DeleteService(m_hSvc)) {
-                // marked for deletion on reboot if handles still open
             }
             CloseServiceHandle(m_hSvc);
             m_hSvc = nullptr;
@@ -109,7 +106,6 @@ public:
             m_hSCM = nullptr;
         }
         if (!m_path.empty()) {
-            // overwrite before delete
             HANDLE hf = CreateFileW(m_path.c_str(), GENERIC_WRITE, 0,
                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hf != INVALID_HANDLE_VALUE) {

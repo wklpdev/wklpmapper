@@ -20,10 +20,6 @@ namespace Trace {
 using LogFn = std::function<void(const wchar_t*)>;
 static LogFn g_log = [](const wchar_t*) {};
 
-// ============================================================================
-//  utilities
-// ============================================================================
-
 struct SectionInfo { uint64_t va; uint32_t size; };
 
 static SectionInfo FindPESection(PTWalk::PageTableWalker& w, uint64_t base, const char* name) {
@@ -75,7 +71,6 @@ static uint64_t ScanPattern(PTWalk::PageTableWalker& w, uint64_t start, uint32_t
     return 0;
 }
 
-// RIP-relative resolve — default: disp at offset 3, instruction length 7
 static uint64_t RipRelative(PTWalk::PageTableWalker& w, uint64_t instr,
                             uint32_t dispOff = 3, uint32_t instrLen = 7) {
     int32_t disp = 0;
@@ -83,8 +78,6 @@ static uint64_t RipRelative(PTWalk::PageTableWalker& w, uint64_t instr,
     return instr + instrLen + disp;
 }
 
-// scan both .text and PAGE sections with a given pattern set
-// returns first hit resolved through RipRelative
 static uint64_t ScanSections(PTWalk::PageTableWalker& w, uint64_t ntBase,
                              const uint8_t* pat, const char* mask, size_t len,
                              uint32_t dispOff = 3, uint32_t instrLen = 7) {
@@ -98,15 +91,11 @@ static uint64_t ScanSections(PTWalk::PageTableWalker& w, uint64_t ntBase,
     return 0;
 }
 
-// ============================================================================
-//  PiDDB cleanup — improved: zeroes the actual name buffer before unlinking
-// ============================================================================
-
 static uint64_t FindPiDDBTable(PTWalk::PageTableWalker& w, uint64_t ntBase) {
     auto text = FindPESection(w, ntBase, ".text");
     if (!text.va) return 0;
 
-    // pattern 1: lea rcx, [PiDDBCacheTable]; call ...; cmp eax, 0x408
+    // lea rcx, [PiDDBCacheTable]; call; cmp eax, 0x408
     static const uint8_t s1[] = {
         0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00,
         0xE8, 0x00, 0x00, 0x00, 0x00,
@@ -115,7 +104,6 @@ static uint64_t FindPiDDBTable(PTWalk::PageTableWalker& w, uint64_t ntBase) {
     uint64_t hit = ScanPattern(w, text.va, text.size, s1, "xxx????x????xxxxx", 17);
     if (hit) return RipRelative(w, hit);
 
-    // pattern 2: lea rcx, [PiDDBCacheTable]; xor r14d, r14d
     static const uint8_t s2[] = {
         0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00,
         0x45, 0x33, 0xF6
@@ -123,7 +111,6 @@ static uint64_t FindPiDDBTable(PTWalk::PageTableWalker& w, uint64_t ntBase) {
     hit = ScanPattern(w, text.va, text.size, s2, "xxx????xxx", 10);
     if (hit) return RipRelative(w, hit);
 
-    // pattern 3: lea rcx, [PiDDBCacheTable]; call ...; mov ebx, eax
     static const uint8_t s3[] = {
         0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00,
         0xE8, 0x00, 0x00, 0x00, 0x00,
@@ -132,7 +119,7 @@ static uint64_t FindPiDDBTable(PTWalk::PageTableWalker& w, uint64_t ntBase) {
     hit = ScanPattern(w, text.va, text.size, s3, "xxx????x????xx", 14);
     if (hit) return RipRelative(w, hit);
 
-    // pattern 4 (24H2): lea rcx, [PiDDBCacheTable]; xor r15d, r15d
+    // 24H2
     static const uint8_t s4[] = {
         0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00,
         0x45, 0x33, 0xFF
@@ -143,13 +130,6 @@ static uint64_t FindPiDDBTable(PTWalk::PageTableWalker& w, uint64_t ntBase) {
     return 0;
 }
 
-// AVL node layout:
-// +0x00  RTL_BALANCED_LINKS (Parent, Left, Right, Balance) = 0x20 bytes
-// +0x20  LIST_ENTRY  (Flink, Blink)
-// +0x30  UNICODE_STRING DriverName (Length, MaxLen, pad, Buffer)
-// +0x40  ULONG TimeDateStamp
-// +0x44  NTSTATUS LoadStatus
-
 static bool CleanPiDDB(PTWalk::PageTableWalker& w, uint64_t ntBase, const wchar_t* driverFile) {
     uint64_t table = FindPiDDBTable(w, ntBase);
     if (!table) {
@@ -159,9 +139,6 @@ static bool CleanPiDDB(PTWalk::PageTableWalker& w, uint64_t ntBase, const wchar_
 
     { wchar_t b[128]; wsprintfW(b, L"[+] PiDDBCacheTable: 0x%I64X", table); g_log(b); }
 
-    // RTL_AVL_TABLE layout:
-    // +0x00  RTL_BALANCED_LINKS BalancedRoot (Parent=+0x00, Left=+0x08, Right=+0x10)
-    // +0x2C  NumberGenericTableElements
     uint32_t numElements = 0;
     w.ReadVirtual(table + 0x2C, &numElements, 4);
     { wchar_t b[128]; wsprintfW(b, L"[*] PiDDB elements: %u", numElements); g_log(b); }
@@ -221,14 +198,12 @@ static bool CleanPiDDB(PTWalk::PageTableWalker& w, uint64_t ntBase, const wchar_
         if (_wcsicmp(cmp, driverFile) == 0) {
             { wchar_t b[300]; wsprintfW(b, L"[+] PiDDB entry: 0x%I64X (%s)", node, entryName); g_log(b); }
 
-            // --- FIX: zero the actual name string in kernel memory ---
-            // prevents recovery even if the node structure is scanned
             if (nameBuf && nameLen > 0) {
                 std::vector<uint8_t> nameZeros(nameLen, 0);
                 w.WriteVirtual(nameBuf, nameZeros.data(), nameLen);
             }
 
-            // unlink LIST_ENTRY (secondary linked list through AVL nodes)
+            // unlink LIST_ENTRY
             uint64_t flink = 0, blink = 0;
             w.ReadVirtual(node + 0x20, &flink, 8);
             w.ReadVirtual(node + 0x28, &blink, 8);
@@ -237,8 +212,7 @@ static bool CleanPiDDB(PTWalk::PageTableWalker& w, uint64_t ntBase, const wchar_
                 w.WriteVirtual(blink, &flink, 8);
             }
 
-            // zero entry data (LIST_ENTRY + DriverName + TimeDateStamp + LoadStatus)
-            // AVL links (Parent/Left/Right/Balance at +0x00) left intact to avoid tree corruption
+            // zero +0x20..+0x48, keep AVL links intact
             uint8_t zeros[0x28]{};
             w.WriteVirtual(node + 0x20, zeros, sizeof(zeros));
 
@@ -251,9 +225,6 @@ static bool CleanPiDDB(PTWalk::PageTableWalker& w, uint64_t ntBase, const wchar_
     return false;
 }
 
-// ============================================================================
-//  KernelHashBucketList cleanup — improved: zeroes name buffer before unlink
-// ============================================================================
 
 static uint64_t FindHashBucketList(PTWalk::PageTableWalker& w, uint64_t ntBase) {
     auto page = FindPESection(w, ntBase, "PAGE");
@@ -271,10 +242,6 @@ static uint64_t FindHashBucketList(PTWalk::PageTableWalker& w, uint64_t ntBase) 
     return 0;
 }
 
-// HashBucket entry layout:
-// +0x00  LIST_ENTRY (Flink, Blink)
-// +0x10  UNICODE_STRING DriverName
-// +0x20  UNICODE_STRING CertName
 static bool CleanHashBucket(PTWalk::PageTableWalker& w, uint64_t ntBase, const wchar_t* driverFile) {
     uint64_t listHead = FindHashBucketList(w, ntBase);
     if (!listHead) {
@@ -303,7 +270,6 @@ static bool CleanHashBucket(PTWalk::PageTableWalker& w, uint64_t ntBase, const w
                 const wchar_t* cmp = base ? base + 1 : name;
 
                 if (_wcsicmp(cmp, driverFile) == 0) {
-                    // --- FIX: zero name buffer before unlinking ---
                     if (nameBuf && nameLen > 0) {
                         std::vector<uint8_t> nz(nameLen, 0);
                         w.WriteVirtual(nameBuf, nz.data(), nameLen);
@@ -318,7 +284,6 @@ static bool CleanHashBucket(PTWalk::PageTableWalker& w, uint64_t ntBase, const w
                         w.WriteVirtual(blink, &flink, 8);
                     }
 
-                    // zero node data to prevent partial recovery
                     uint8_t zeros[0x30]{};
                     w.WriteVirtual(cur, zeros, sizeof(zeros));
 
@@ -337,22 +302,7 @@ static bool CleanHashBucket(PTWalk::PageTableWalker& w, uint64_t ntBase, const w
     return false;
 }
 
-// ============================================================================
-//  MmUnloadedDrivers / MmLastUnloadedDriver — NEW
-//  cleans the kernel ring buffer that tracks recently unloaded drivers
-// ============================================================================
-
-// MM_UNLOADED_DRIVER layout (x64):
-// +0x00  UNICODE_STRING Name  (Length, MaxLen, pad, Buffer = 16 bytes)
-// +0x10  PVOID ModuleStart
-// +0x18  PVOID ModuleEnd
-// +0x20  LARGE_INTEGER UnloadTime
-// total: 0x28 per entry, 50 entries (MI_MAX_UNLOADED_DRIVERS)
-
 static uint64_t FindMmUnloadedDrivers(PTWalk::PageTableWalker& w, uint64_t ntBase) {
-    // MiRememberUnloadedDriver references MmUnloadedDrivers
-    // pattern A: mov rax, [MmUnloadedDrivers]; test rax, rax
-    //   48 8B 05 ?? ?? ?? ?? 48 85 C0
     static const uint8_t pA[] = {
         0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00,
         0x48, 0x85, 0xC0
@@ -360,8 +310,6 @@ static uint64_t FindMmUnloadedDrivers(PTWalk::PageTableWalker& w, uint64_t ntBas
     uint64_t r = ScanSections(w, ntBase, pA, "xxx????xxx", 10);
     if (r) return r;
 
-    // pattern B: mov r10, [MmUnloadedDrivers]; test r10, r10
-    //   4C 8B 15 ?? ?? ?? ?? 4D 85 D2
     static const uint8_t pB[] = {
         0x4C, 0x8B, 0x15, 0x00, 0x00, 0x00, 0x00,
         0x4D, 0x85, 0xD2
@@ -369,8 +317,7 @@ static uint64_t FindMmUnloadedDrivers(PTWalk::PageTableWalker& w, uint64_t ntBas
     r = ScanSections(w, ntBase, pB, "xxx????xxx", 10);
     if (r) return r;
 
-    // pattern C (24H2): mov rax, [MmUnloadedDrivers]; xor ebx, ebx; test rax, rax
-    //   48 8B 05 ?? ?? ?? ?? 33 DB 48 85 C0
+    // 24H2
     static const uint8_t pC[] = {
         0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00,
         0x33, 0xDB, 0x48, 0x85, 0xC0
@@ -382,8 +329,6 @@ static uint64_t FindMmUnloadedDrivers(PTWalk::PageTableWalker& w, uint64_t ntBas
 }
 
 static uint64_t FindMmLastUnloadedDriver(PTWalk::PageTableWalker& w, uint64_t ntBase) {
-    // pattern A: mov eax, [MmLastUnloadedDriver]; cmp eax, 32h (50)
-    //   8B 05 ?? ?? ?? ?? 83 F8 32
     static const uint8_t pA[] = {
         0x8B, 0x05, 0x00, 0x00, 0x00, 0x00,
         0x83, 0xF8, 0x32
@@ -391,8 +336,6 @@ static uint64_t FindMmLastUnloadedDriver(PTWalk::PageTableWalker& w, uint64_t nt
     uint64_t r = ScanSections(w, ntBase, pA, "xx????xxx", 9, 2, 6);
     if (r) return r;
 
-    // pattern B: mov r8d, [MmLastUnloadedDriver]; cmp r8d, 32h
-    //   44 8B 05 ?? ?? ?? ?? 41 83 F8 32
     static const uint8_t pB[] = {
         0x44, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00,
         0x41, 0x83, 0xF8, 0x32
@@ -400,8 +343,6 @@ static uint64_t FindMmLastUnloadedDriver(PTWalk::PageTableWalker& w, uint64_t nt
     r = ScanSections(w, ntBase, pB, "xxx????xxxx", 11);
     if (r) return r;
 
-    // pattern C: cmp dword ptr [MmLastUnloadedDriver], 32h
-    //   83 3D ?? ?? ?? ?? 32
     static const uint8_t pC[] = {
         0x83, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x32
     };
@@ -418,7 +359,6 @@ static bool CleanMmUnloadedDrivers(PTWalk::PageTableWalker& w, uint64_t ntBase, 
         return false;
     }
 
-    // MmUnloadedDrivers is a POINTER to the array
     uint64_t arrayBase = 0;
     w.ReadVirtual(pMmUnloaded, &arrayBase, 8);
     if (!arrayBase || arrayBase < 0xFFFF000000000000ULL) {
@@ -435,7 +375,6 @@ static bool CleanMmUnloadedDrivers(PTWalk::PageTableWalker& w, uint64_t ntBase, 
         { wchar_t b[128]; wsprintfW(b, L"[+] MmLastUnloadedDriver: idx=%u", lastIdx); g_log(b); }
     }
 
-    // scan all 50 entries
     bool cleaned = false;
     for (uint32_t i = 0; i < 50; i++) {
         uint64_t entryVA = arrayBase + i * 0x28;
@@ -455,13 +394,11 @@ static bool CleanMmUnloadedDrivers(PTWalk::PageTableWalker& w, uint64_t ntBase, 
         const wchar_t* cmp = slash ? slash + 1 : name;
 
         if (_wcsicmp(cmp, driverFile) == 0) {
-            // zero the name string buffer in kernel memory
             if (nameBufPtr && nameLen > 0) {
                 std::vector<uint8_t> nameZeros(nameLen, 0);
                 w.WriteVirtual(nameBufPtr, nameZeros.data(), nameLen);
             }
 
-            // zero the entire MM_UNLOADED_DRIVER entry
             uint8_t zeros[0x28]{};
             w.WriteVirtual(entryVA, zeros, sizeof(zeros));
 
@@ -477,11 +414,6 @@ static bool CleanMmUnloadedDrivers(PTWalk::PageTableWalker& w, uint64_t ntBase, 
     return true;
 }
 
-// ============================================================================
-//  ETW Threat Intelligence — disable/restore
-//  patches EtwEventWrite to ret during sensitive operations
-// ============================================================================
-
 struct EtwState {
     uint64_t etwWriteVA = 0;
     uint8_t  origBytes[8]{};
@@ -490,13 +422,10 @@ struct EtwState {
 
 static EtwState g_etwState;
 
-// uses pre-parsed export table — the manual walk was doing thousands of
-// individual ReadVirtual calls through the LRU cache and failing silently
 static bool DisableEtwWrite(PTWalk::PageTableWalker& w, uint64_t ntBase,
                             const KMapper::ExportTable& ntExports) {
     g_etwState.patched = false;
 
-    // try export names — covers most Windows builds
     static const char* names[] = {
         "EtwEventWrite",
         "EtwWrite",
@@ -516,8 +445,7 @@ static bool DisableEtwWrite(PTWalk::PageTableWalker& w, uint64_t ntBase,
         }
     }
 
-    // fallback: ParseExports skips forwarded exports, so do a raw walk
-    // that also checks forwards and handles them
+    // fallback raw walk for forwarded exports
     if (!g_etwState.etwWriteVA) {
         uint32_t peOff = 0;
         w.ReadVirtual(ntBase + 0x3C, &peOff, 4);
@@ -536,7 +464,6 @@ static bool DisableEtwWrite(PTWalk::PageTableWalker& w, uint64_t ntBase,
                     uint32_t ordsTblR  = *reinterpret_cast<uint32_t*>(expDir + 0x24);
 
                     if (nNames && nNames <= 0x10000) {
-                        // bulk read all name RVAs + ordinals (fast, avoids per-entry reads)
                         std::vector<uint32_t> nameRVAs(nNames);
                         std::vector<uint16_t> ordinals(nNames);
                         w.ReadVirtual(ntBase + namesTblR, nameRVAs.data(), nNames * 4);
@@ -582,13 +509,12 @@ static bool DisableEtwWrite(PTWalk::PageTableWalker& w, uint64_t ntBase,
         return false;
     }
 
-    // save original bytes
     if (!w.ReadVirtual(g_etwState.etwWriteVA, g_etwState.origBytes, sizeof(g_etwState.origBytes))) {
         g_log(L"[!] cant read EtwEventWrite prologue");
         return false;
     }
 
-    // patch: xor eax, eax; ret  = STATUS_SUCCESS, 3 bytes
+    // xor eax,eax; ret
     uint8_t patch[] = { 0x33, 0xC0, 0xC3 };
     if (!w.WriteVirtual(g_etwState.etwWriteVA, patch, sizeof(patch))) {
         g_log(L"[!] cant patch EtwEventWrite");
@@ -613,10 +539,6 @@ static bool RestoreEtwWrite(PTWalk::PageTableWalker& w) {
     return true;
 }
 
-// ============================================================================
-//  USN Journal cleanup — delete and recreate to remove driver file traces
-// ============================================================================
-
 static bool CleanUsnJournal(const wchar_t* volumePath) {
     HANDLE hVol = CreateFileW(volumePath,
         GENERIC_READ | GENERIC_WRITE,
@@ -628,7 +550,6 @@ static bool CleanUsnJournal(const wchar_t* volumePath) {
         return false;
     }
 
-    // query current journal
     USN_JOURNAL_DATA journalData{};
     DWORD bytesReturned = 0;
     if (!DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL,
@@ -638,11 +559,9 @@ static bool CleanUsnJournal(const wchar_t* volumePath) {
         return true; // no journal = nothing to clean
     }
 
-    // save params for recreation
     DWORDLONG savedMaxSize = journalData.MaximumSize;
     DWORDLONG savedAllocDelta = journalData.AllocationDelta;
 
-    // delete the journal
     DELETE_USN_JOURNAL_DATA deleteData{};
     deleteData.UsnJournalID = journalData.UsnJournalID;
     deleteData.DeleteFlags = USN_DELETE_FLAG_DELETE | USN_DELETE_FLAG_NOTIFY;
@@ -655,7 +574,6 @@ static bool CleanUsnJournal(const wchar_t* volumePath) {
         return false;
     }
 
-    // recreate with same parameters
     CREATE_USN_JOURNAL_DATA createData{};
     createData.MaximumSize = savedMaxSize;
     createData.AllocationDelta = savedAllocDelta;
@@ -668,23 +586,15 @@ static bool CleanUsnJournal(const wchar_t* volumePath) {
     return true;
 }
 
-// ============================================================================
-//  main cleanup
-// ============================================================================
-
-// kernel-mode cleanup — call while phys R/W is active
 static void CleanAll(PTWalk::PageTableWalker& w, uint64_t ntBase, const wchar_t* driverFile) {
     CleanPiDDB(w, ntBase, driverFile);
     CleanHashBucket(w, ntBase, driverFile);
     CleanMmUnloadedDrivers(w, ntBase, driverFile);
-    // event log nuke removed — it was destructive and ineffective against ACs
 }
 
-// usermode cleanup — call after driver unload, no phys R/W needed
 static void CleanAllUsermode(const wchar_t* driverPath) {
     if (!driverPath || !driverPath[0]) return;
 
-    // determine volume from driver file path
     if (driverPath[1] == L':') {
         wchar_t vol[8];
         wsprintfW(vol, L"\\\\.\\%c:", driverPath[0]);

@@ -7,7 +7,6 @@
 
 namespace PhysMem {
 
-// physical memory range from registry (Windows equivalent of e820)
 struct PhysMemRange {
     uint64_t start;
     uint64_t length;
@@ -17,8 +16,6 @@ struct PhysMemRange {
     }
 };
 
-// read the physical memory map from the registry
-// parses HKLM\HARDWARE\RESOURCEMAP\System Resources\Physical Memory\.Translated
 inline std::vector<PhysMemRange> GetPhysicalMemoryRanges() {
     std::vector<PhysMemRange> ranges;
 
@@ -372,15 +369,12 @@ public:
         uint64_t end = pa + size;
         if (end < pa) return false;  // overflow
 
-        // layer 1: hard blacklist
         if (pa < 0x1000) return false;
         if (end > 0xA0000 && pa < 0x100000) return false;
         if (end > 0xC0000000ULL && pa < 0x100000000ULL) return false;
 
-        // layer 2: upper bound
         if (pa >= m_physCap || end > m_physCap) return false;
 
-        // layer 3: registry whitelist
         if (m_hasRanges) {
             for (const auto& r : m_ramRanges) {
                 if (pa >= r.start && end <= r.end())

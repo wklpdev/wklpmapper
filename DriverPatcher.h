@@ -86,8 +86,6 @@ static uint64_t VirtToPhys(PhysMem::PhysicalMemoryRW& pm, uint64_t cr3, uint64_t
     return (e & 0x000FFFFFFFFFF000ULL) | (va & 0xFFF);
 }
 
-// iSharePp.sys MmMapIoSpace null-check patch
-// read handler at 0x80A3, write handler at 0x8255, cave at 0x18786
 
 static const uint8_t kExpectedAtPatchSite[] = { 0x4C, 0x8B, 0xC0, 0x83, 0xE9, 0x01 };
 static const uint8_t kExpectedRepMovsb[]    = { 0xF3, 0xA4 };
@@ -137,7 +135,6 @@ static bool ReadKernelBytes(PhysMem::PhysicalMemoryRW& pm, uint64_t cr3,
     while (done < len) {
         uint64_t pa = VirtToPhys(pm, cr3, va + done);
         if (!pa) return false;
-        // read up to page boundary
         size_t pageRem = 0x1000 - ((va + done) & 0xFFF);
         size_t chunk = (len - done < pageRem) ? len - done : pageRem;
         if (!pm.ReadPhysical(pa, dst + done, chunk)) return false;
@@ -220,7 +217,6 @@ bool PatchDriver(PhysMem::PhysicalMemoryRW& pm, const wchar_t* driverPath, uint6
         }
     }
 
-    // cave first, then JMPs
     PatchEntry ordered[] = {
         { 0x18786, kReadCave,  sizeof(kReadCave),  "read-cave"  },
         { 0x1879D, kWriteCave, sizeof(kWriteCave), "write-cave" },
@@ -230,7 +226,6 @@ bool PatchDriver(PhysMem::PhysicalMemoryRW& pm, const wchar_t* driverPath, uint6
 
     for (auto& p : ordered) {
         uint64_t va = (uint64_t)drvBase + p.rva;
-        // may span a page boundary, write per-page
         size_t done = 0;
         while (done < p.len) {
             uint64_t curVA = va + done;

@@ -16,7 +16,6 @@ static bool RunPowerShell(const wchar_t* cmd) {
     full += cmd;
     full += L"\"";
 
-    // CreateProcessW may modify lpCommandLine, use a mutable copy
     std::vector<wchar_t> cmdBuf(full.begin(), full.end());
     cmdBuf.push_back(L'\0');
 
@@ -78,7 +77,6 @@ bool IsHvciEnabled() {
             L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
             L"Enabled", val);
     if (!readOk) {
-        // key missing or unreadable, assume enabled
         return true;
     }
     return val != 0;
@@ -105,7 +103,6 @@ bool IsTestSigningOn() {
     return (ci.CodeIntegrityOptions & 0x2) != 0;
 }
 
-// returns: 1 = enabled, 0 = disabled, -1 = unknown (reg read failed, assume enabled)
 int IsBlocklistEnabled() {
     DWORD val = 1;
     bool ok = RegGetDword(HKEY_LOCAL_MACHINE,
@@ -150,7 +147,6 @@ bool DisableDefenderRt() {
 }
 
 bool AddDefenderExclusion(const wchar_t* path) {
-    // escape single quotes for PowerShell: ' -> ''
     std::wstring escaped;
     for (const wchar_t* p = path; *p; ++p) {
         escaped += *p;

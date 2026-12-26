@@ -123,18 +123,12 @@ inline uint64_t FindSystemCR3(PhysMem::PhysicalMemoryRW& phys, uint64_t ntoskrnl
 
     bool hasRanges = phys.HasMemoryRanges();
 
-    // method 0: PROCESSOR_START_BLOCK low-memory scan (PCILeech algorithm)
-    // the kernel loader places a PROCESSOR_START_BLOCK somewhere in the first 1MB
-    // of physical memory. its position is randomized on recent Windows builds.
-    // identification: JMP signature at +0x000, kernel VA (LmTarget) at +0x070,
-    // system CR3 (DirectoryTableBase) at +0x0A0.
-    // safe range: 0x1000-0xA0000 (first 640KB, before MmNonCached BSOD zone)
+    // PROCESSOR_START_BLOCK scan (0x1000-0x9F000)
     if (g_crLog) g_crLog(L"[*] cr3 scan: PCILeech low-stub (0x1000-0x9F000, JMP sig)");
 
     for (uint64_t page = 0x1000; page < 0xA0000; page += 0x1000) {
         if (hasRanges && !phys.IsValidRAM(page, 0x1000)) continue;
 
-        // check PROCESSOR_START_BLOCK JMP signature at +0x000
         // the first qword is a JMP REL32 instruction: E9 xx 06 01 00 00 00 00
         // mask: 0xffffffffffff00ff, displacement byte at +1 varies
         uint64_t jmpSig = phys.ReadPhys<uint64_t>(page);
@@ -210,8 +204,7 @@ inline uint64_t FindSystemCR3(PhysMem::PhysicalMemoryRW& phys, uint64_t ntoskrnl
         return 0;
     }
 
-    // method 1: scan for PML4 tables validated against known ntoskrnl VA
-    // skipped in safeOnly mode
+    // PML4 brute with ntoskrnl validation
     if (ntoskrnlVA && !safeOnly) {
         if (g_crLog) {
             if (maxScanPA) {
@@ -290,8 +283,7 @@ inline uint64_t FindSystemCR3(PhysMem::PhysicalMemoryRW& phys, uint64_t ntoskrnl
         }
     }
 
-    // method 2: self-referencing PML4 (works on older builds without KVAS)
-    // skipped in safeOnly mode
+    // self-ref PML4
     if (safeOnly) {
         if (g_crLog) g_crLog(L"[*] skipping PML4/self-ref (safeOnly), going to EPROCESS brute");
     } else {
@@ -323,11 +315,7 @@ inline uint64_t FindSystemCR3(PhysMem::PhysicalMemoryRW& phys, uint64_t ntoskrnl
     }
     } // end if (!safeOnly) for methods 1+2
 
-    // method 3: EPROCESS brute force
-    // EPROCESS brute: reads fixed offsets within each page (no pointer following)
-    // BUT MmNonCached still crashes on cached kernel pages above 0xA0000.
-    // in safeOnly mode, only scan range 0 (0x1000-0xA0000) which is safe.
-    // EPROCESS is almost never in the first 640K, so this is a last resort.
+    // EPROCESS brute
     if (safeOnly) {
         if (g_crLog) g_crLog(L"[*] EPROCESS brute skipped (safeOnly)");
     } else {

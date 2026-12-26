@@ -17,7 +17,6 @@
 static std::atomic<bool> g_busy{false};
 static HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 
-// WriteFile direct, no CRT buffer
 static void LogRaw(const char* s, int len) {
     if (g_logHandle != INVALID_HANDLE_VALUE && len > 0) {
         DWORD w = 0;
@@ -30,7 +29,6 @@ static void LogRaw(const char* s, int len) {
 }
 
 void LogInit() {
-    // build log path next to the exe, not in CWD
     wchar_t exePath[MAX_PATH]{};
     DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (exeLen == 0 || exeLen >= MAX_PATH) {
@@ -70,13 +68,11 @@ static void WriteLogFile(const wchar_t* msg) {
     }
 }
 
-// console + file
 void Log(const wchar_t* msg) {
     wprintf(L"%s\n", msg);
     WriteLogFile(msg);
 }
 
-// file only — sub-module verbose output
 void LogFile(const wchar_t* msg) {
     WriteLogFile(msg);
 }

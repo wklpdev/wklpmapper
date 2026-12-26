@@ -54,8 +54,6 @@ public:
         return false;
     }
 
-    // walk PsLoadedModuleList (kernel doubly-linked list of LDR_DATA_TABLE_ENTRY)
-    // find the entry whose BaseDllName matches drvFileName, zero both name fields
     static bool ClearLdrEntry(PTWalk::PageTableWalker& walker,
                               uint64_t ntBase,
                               const KMapper::ExportTable& ntExports,
@@ -100,7 +98,6 @@ public:
                 walker.ReadVirtual(current + OFF_LDR_BASEDLLNAME + 8, &nameBuf, 8);
 
                 if (nameBuf && nameBuf > 0xFFFF000000000000ULL) {
-                    // read the unicode string content
                     wchar_t entryName[256] = {};
                     uint16_t readLen = (nameLen < 510) ? nameLen : 510;
                     walker.ReadVirtual(nameBuf, entryName, readLen);
@@ -110,12 +107,7 @@ public:
                     if (_wcsicmp(entryName, drvFileName) == 0) {
                         USHORT zero = 0;
 
-                        // IMPORTANT: zero the string CONTENTS, never the Buffer pointer.
-                        // kernel calls ExFreePool on the buffer during driver unload —
-                        // NULLing the pointer causes BAD_POOL_CALLER (0xC2).
-                        // set Length = 0, leave MaxLength + Buffer intact for safe free.
-
-                        // FullDllName: read buffer pointer and length, wipe content
+                        // zero string contents, not the Buffer ptr (BAD_POOL_CALLER)
                         uint16_t fullLen = 0;
                         uint64_t fullBuf = 0;
                         walker.ReadVirtual(current + OFF_LDR_FULLDLLNAME, &fullLen, 2);
@@ -241,7 +233,6 @@ public:
 
         g_log(L"[*] clearing traces...");
 
-        // save path before unload — needed for USN journal cleanup
         std::wstring drvPathCopy = svc.GetPath();
         const wchar_t* drvFile = drvPathCopy.c_str();
         const wchar_t* slash = wcsrchr(drvFile, L'\\');
